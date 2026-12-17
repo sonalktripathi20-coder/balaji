@@ -1,0 +1,221 @@
+:root {
+    --br-navy: #0f223d;
+    --br-navy-light: #1a3358;
+    --br-accent: #2563eb;
+    --br-bg: #f4f6f9;
+    --br-border: #e2e8f0;
+    --br-sidebar-w: 256px;
+}
+
+body {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: var(--br-bg);
+    color: #1e293b;
+    font-size: 0.9rem;
+}
+
+.erp-wrapper {
+    display: flex;
+    min-height: 100vh;
+}
+
+.erp-sidebar {
+    width: var(--br-sidebar-w);
+    background: var(--br-navy);
+    color: #cbd5e1;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.25s ease;
+    z-index: 1040;
+}
+
+.erp-sidebar .brand-box {
+    padding: 1rem 1.25rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.erp-sidebar .nav-section {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #64748b;
+    padding: 0.85rem 1.25rem 0.35rem;
+    font-weight: 700;
+}
+
+.erp-sidebar .nav-link {
+    color: #cbd5e1;
+    padding: 0.55rem 1.25rem;
+    font-size: 0.84rem;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    border-left: 3px solid transparent;
+    transition: all 0.15s ease;
+}
+
+.erp-sidebar .nav-link:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.erp-sidebar .nav-link.active {
+    color: #ffffff;
+    background: rgba(37, 99, 235, 0.18);
+    border-left-color: #60a5fa;
+    font-weight: 600;
+}
+
+.erp-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.erp-header {
+    background: #ffffff;
+    border-bottom: 1px solid var(--br-border);
+    padding: 0.7rem 1.5rem;
+    position: sticky;
+    top: 0;
+    z-index: 1020;
+}
+
+.erp-content {
+    flex: 1;
+    padding: 1.25rem 1.5rem;
+}
+
+.erp-card {
+    background: #ffffff;
+    border: 1px solid var(--br-border);
+    border-radius: 0.65rem;
+    box-shadow: 0 1px 2px rgba(15, 34, 61, 0.03);
+}
+
+.kpi-card {
+    background: #ffffff;
+    border: 1px solid var(--br-border);
+    border-radius: 0.65rem;
+    padding: 0.95rem 1.1rem;
+    transition: border-color 0.15s ease;
+}
+
+.kpi-card:hover {
+    border-color: #cbd5e1;
+}
+
+.kpi-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 0.5rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.1rem;
+}
+
+.kpi-value {
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: #0f172a;
+    line-height: 1.2;
+}
+
+.kpi-label {
+    font-size: 0.76rem;
+    color: #64748b;
+    font-weight: 500;
+}
+
+.table > thead th {
+    background-color: #f8fafc;
+    color: #475569;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-weight: 600;
+    border-bottom: 1px solid var(--br-border);
+    white-space: nowrap;
+}
+
+.table > tbody td {
+    vertical-align: middle;
+    font-size: 0.85rem;
+}
+
+.kanban-board {
+    display: flex;
+    gap: 1rem;
+    overflow-x: auto;
+    padding-bottom: 0.75rem;
+}
+
+.kanban-col {
+    min-width: 270px;
+    max-width: 290px;
+    background: #f8fafc;
+    border: 1px solid var(--br-border);
+    border-radius: 0.65rem;
+    flex-shrink: 0;
+}
+
+.kanban-item {
+    background: #ffffff;
+    border: 1px solid var(--br-border);
+    border-radius: 0.5rem;
+    padding: 0.75rem;
+    margin-bottom: 0.6rem;
+    cursor: pointer;
+}
+
+.kanban-item:hover {
+    border-color: var(--br-accent);
+}
+
+.chatbot-fab {
+    position: fixed;
+    right: 1.5rem;
+    bottom: 1.5rem;
+    z-index: 1050;
+    width: 50px;
+    height: 50px;
+    border-radius: 50%;
+    background: var(--br-navy);
+    color: #fff;
+    border: none;
+    box-shadow: 0 6px 20px rgba(15, 34, 61, 0.25);
+}
+
+.chatbot-drawer {
+    position: fixed;
+    right: 1.5rem;
+    bottom: 5.25rem;
+    width: 350px;
+    max-width: calc(100vw - 2rem);
+    z-index: 1050;
+    display: none;
+}
+
+.bg-navy { background-color: var(--br-navy) !important; color: #fff; }
+.btn-navy { background-color: var(--br-navy); border-color: var(--br-navy); color: #fff; }
+.btn-navy:hover { background-color: var(--br-navy-light); border-color: var(--br-navy-light); color: #fff; }
+
+@media (max-width: 991.98px) {
+    .erp-sidebar {
+        position: fixed;
+        top: 0;
+        bottom: 0;
+        left: 0;
+        transform: translateX(-100%);
+    }
+    .erp-sidebar.show {
+        transform: translateX(0);
+    }
+    .erp-content {
+        padding: 1rem;
+    }
+}
