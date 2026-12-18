@@ -26,24 +26,24 @@ A full-stack **Real Estate Business Management ERP + CRM** built strictly on **P
 ## 2. Database & ER Diagram (`balaji_realty_db`)
 
 - **Database Name:** `balaji_realty_db`
-- **SQL Dump File:** [balaji_realty_db.sql](balaji_realty_db.sql) (63 tables including `migrations`, primary keys, foreign keys, and seeded demo data).
+- **SQL Dump File:** [db/balaji_realty_db.sql](db/balaji_realty_db.sql) (65 tables including `migrations`, primary keys, foreign keys, and seeded demo data).
 - **Entity-Relationship Diagram:** [ER_DIAGRAM.md](ER_DIAGRAM.md).
 
 ### Import into phpMyAdmin (XAMPP)
 1. Start **Apache** and **MySQL** in XAMPP Control Panel.
-2. Open `http://localhost/phpmyadmin` -> **Import** tab -> select `balaji_realty_db.sql` -> click **Import**.
+2. Open `http://localhost/phpmyadmin` -> **Import** tab -> select `db/balaji_realty_db.sql` -> click **Import**.
 
 *(Or via CodeIgniter CLI: `php spark migrate`, `php spark db:seed BalajiRealtySeeder`.)*
 
 ---
 
-## 3. Running Locally in XAMPP (`http://localhost/balaji-realty/public/`)
+## 3. Running Locally in XAMPP (`http://localhost/balaji/`)
 
-1. Link or copy this project to `C:\xampp\htdocs\balaji-realty`:
+1. Link or copy this project to `C:\xampp\htdocs\balaji`:
    ```cmd
-   mklink /J "C:\xampp\htdocs\balaji-realty" "C:\Users\Sonal Tripathi\OneDrive\Desktop\balaji"
+   mklink /J "C:\xampp\htdocs\balaji" "C:\Users\Sonal Tripathi\OneDrive\Desktop\balaji"
    ```
-2. Open **`http://localhost/balaji-realty/public/`** in your browser.
+2. Open **`http://localhost/balaji/`** in your browser (or run `php spark serve --host 127.0.0.1 --port 8080` and open **`http://localhost:8080/`**).
 
 ---
 

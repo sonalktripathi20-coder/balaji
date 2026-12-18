@@ -33,7 +33,7 @@ class DealController extends BaseController
             ->join('customers c', 'c.id = d.customer_id')
             ->join('properties p', 'p.id = d.property_id')
             ->join('users su', 'su.id = d.assigned_staff_id', 'left');
-        if ($this->currentRole() === 'staff') {
+        if (in_array($this->currentRole(), ['staff', 'telecaller'], true)) {
             $builder->where('d.assigned_staff_id', $this->currentUserId());
         } elseif ($this->currentRole() === 'channel_partner') {
             $builder->where('d.channel_partner_id', $this->getLinkedChannelPartnerId() ?? 0);
@@ -84,6 +84,12 @@ class DealController extends BaseController
         if (! $deal) {
             return $this->jsonError('Deal not found.', 404);
         }
+        if (in_array($this->currentRole(), ['staff', 'telecaller'], true) && (int) $deal['assigned_staff_id'] !== $this->currentUserId()) {
+            return $this->jsonError('Access Denied: Deal is not assigned to you.', 403);
+        }
+        if ($this->currentRole() === 'channel_partner') {
+            return $this->jsonError('Access Denied: Channel partners cannot modify deal stages directly.', 403);
+        }
         $now = date('Y-m-d H:i:s');
         $upd = ['stage' => $newStage, 'updated_at' => $now];
         if (in_array($newStage, ['Successful', 'Deal Successful'], true)) {
@@ -112,7 +118,7 @@ class DealController extends BaseController
             ->join('users su', 'su.id = d.assigned_staff_id', 'left')
             ->join('channel_partners cp', 'cp.id = d.channel_partner_id', 'left');
 
-        if ($this->currentRole() === 'staff') {
+        if (in_array($this->currentRole(), ['staff', 'telecaller'], true)) {
             $builder->where('d.assigned_staff_id', $this->currentUserId());
         } elseif ($this->currentRole() === 'channel_partner') {
             $builder->where('d.channel_partner_id', $this->getLinkedChannelPartnerId() ?? 0);
@@ -129,6 +135,9 @@ class DealController extends BaseController
     {
         if (! has_permission('deals.create') && ! has_permission('deals.edit')) {
             return $this->jsonError('Forbidden.', 403);
+        }
+        if ($this->currentRole() === 'channel_partner') {
+            return $this->jsonError('Access Denied: Channel partners cannot create or modify financial deals directly.', 403);
         }
         $id         = (int) $this->request->getPost('id');
         $propertyId = (int) $this->request->getPost('property_id');
@@ -190,6 +199,9 @@ class DealController extends BaseController
         $oldStage = null;
         if ($id > 0) {
             $old = $this->db->table('deals')->where('id', $id)->get()->getRowArray();
+            if (! $old || (in_array($this->currentRole(), ['staff', 'telecaller'], true) && (int) $old['assigned_staff_id'] !== $this->currentUserId())) {
+                return $this->jsonError('Access Denied: Deal not found or not assigned to you.', 403);
+            }
             $oldStage = $old['stage'] ?? null;
             $this->db->table('deals')->where('id', $id)->update($data);
             $dealId = $id;
@@ -224,8 +236,9 @@ class DealController extends BaseController
     private function calculatePartnerCommission(string $dealType, float $dealAmount, ?int $partnerId): array
     {
         if (! $partnerId || $dealAmount <= 0) {
-            return [0.0, 0.0, null];
+            return [0.0, 0.0, null, ''];
         }
+        $tdsPct = (float) get_setting('default_tds_percent', 5.0);
         $rule = $this->db->table('commission_rules')
             ->where('is_active', 1)
             ->where('min_deal_amount <=', $dealAmount)
@@ -234,18 +247,30 @@ class DealController extends BaseController
             ->get()->getRowArray();
 
         if ($rule) {
+            $ver = (int) ($rule['version'] ?? 1);
             if ($rule['calc_type'] === 'fixed') {
                 $amt = (float) $rule['rate_or_amount'];
                 $pct = round(($amt / $dealAmount) * 100, 2);
-                return [$amt, $pct, $rule];
+                $tds = round($amt * ($tdsPct / 100), 2);
+                $net = round($amt - $tds, 2);
+                $breakdown = "Fixed Rule '{$rule['name']}' (v{$ver}): Gross ₹" . number_format($amt, 2) . " ({$pct}% eff.) | TDS {$tdsPct}% (-₹" . number_format($tds, 2) . ") = Net ₹" . number_format($net, 2);
+                return [$amt, $pct, $rule, $breakdown];
             }
             $pct = (float) $rule['rate_or_amount'];
-            return [round($dealAmount * ($pct / 100), 2), $pct, $rule];
+            $amt = round($dealAmount * ($pct / 100), 2);
+            $tds = round($amt * ($tdsPct / 100), 2);
+            $net = round($amt - $tds, 2);
+            $breakdown = "Rule '{$rule['name']}' (v{$ver}): Deal ₹" . number_format($dealAmount, 2) . " × {$pct}% = Gross ₹" . number_format($amt, 2) . " | TDS {$tdsPct}% (-₹" . number_format($tds, 2) . ") = Net ₹" . number_format($net, 2);
+            return [$amt, $pct, $rule, $breakdown];
         }
 
-        $cp = $this->db->table('channel_partners')->where('id', $partnerId)->get()->getRowArray();
+        $cp  = $this->db->table('channel_partners')->where('id', $partnerId)->get()->getRowArray();
         $pct = (float) ($cp['commission_rate_percent'] ?? get_setting('default_partner_share_percent', 1.5));
-        return [round($dealAmount * ($pct / 100), 2), $pct, null];
+        $amt = round($dealAmount * ($pct / 100), 2);
+        $tds = round($amt * ($tdsPct / 100), 2);
+        $net = round($amt - $tds, 2);
+        $breakdown = "Partner Default Rate ({$pct}%, v1): Deal ₹" . number_format($dealAmount, 2) . " × {$pct}% = Gross ₹" . number_format($amt, 2) . " | TDS {$tdsPct}% (-₹" . number_format($tds, 2) . ") = Net ₹" . number_format($net, 2);
+        return [$amt, $pct, null, $breakdown];
     }
 
     private function applyDealSideEffects(int $dealId, int $propertyId, string $dealType, string $stage, float $dealAmount, ?int $partnerId, int $staffId): void
@@ -257,32 +282,88 @@ class DealController extends BaseController
             $newPropStatus = $dealType === 'Rent' ? 'Rented' : 'Sold';
             $this->db->table('properties')->where('id', $propertyId)->update(['status' => $newPropStatus, 'updated_at' => $now]);
 
-            if ($partnerId && ! $this->db->table('commissions')->where('deal_id', $dealId)->get()->getRowArray()) {
-                [$partnerCommission, $partnerPct, $rule] = $this->calculatePartnerCommission($dealType, $dealAmount, $partnerId);
+            // Prevent duplicate active commission generation for the same deal
+            $existingActiveComm = $this->db->table('commissions')->where(['deal_id' => $dealId, 'is_reversed' => 0])->get()->getRowArray();
+            if ($partnerId && ! $existingActiveComm) {
+                [$partnerCommission, $partnerPct, $rule, $breakdown] = $this->calculatePartnerCommission($dealType, $dealAmount, $partnerId);
                 if ($partnerCommission > 0) {
                     $tdsPct = (float) get_setting('default_tds_percent', 5.0);
                     $tdsAmt = round($partnerCommission * ($tdsPct / 100), 2);
+                    $ruleVer = $rule ? (int) ($rule['version'] ?? 1) : 1;
                     $this->db->table('commissions')->insert([
-                        'commission_code'    => generate_code('COM-' . date('Y'), 'commissions', 'commission_code', 3),
-                        'channel_partner_id' => $partnerId,
-                        'staff_id'           => $staffId ?: null,
-                        'deal_id'            => $dealId,
-                        'property_id'        => $propertyId,
-                        'deal_amount'        => $dealAmount,
-                        'commission_percent' => $partnerPct,
-                        'commission_amount'  => $partnerCommission,
-                        'tds_percent'        => $tdsPct,
-                        'tds_amount'         => $tdsAmt,
-                        'net_payable'        => round($partnerCommission - $tdsAmt, 2),
-                        'approval_status'    => 'Pending',
-                        'payout_status'      => 'Pending',
-                        'notes'              => $rule ? ('Auto-calculated via rule: ' . $rule['name']) : 'Auto-calculated on deal closure',
-                        'created_at'         => $now,
-                        'updated_at'         => $now,
+                        'commission_code'       => generate_code('COM-' . date('Y'), 'commissions', 'commission_code', 3),
+                        'channel_partner_id'    => $partnerId,
+                        'staff_id'              => $staffId ?: null,
+                        'deal_id'               => $dealId,
+                        'property_id'           => $propertyId,
+                        'rule_id'               => $rule ? (int) $rule['id'] : null,
+                        'rule_version'          => $ruleVer,
+                        'deal_amount'           => $dealAmount,
+                        'commission_percent'    => $partnerPct,
+                        'commission_amount'     => $partnerCommission,
+                        'tds_percent'           => $tdsPct,
+                        'tds_amount'            => $tdsAmt,
+                        'net_payable'           => round($partnerCommission - $tdsAmt, 2),
+                        'calculation_breakdown' => $breakdown,
+                        'approval_status'       => 'Pending',
+                        'payout_status'         => 'Pending',
+                        'payout_request_status' => 'None',
+                        'dispute_status'        => 'None',
+                        'is_reversed'           => 0,
+                        'notes'                 => $rule ? ("Auto-calculated via rule: {$rule['name']} (v{$ruleVer})") : 'Auto-calculated on deal closure',
+                        'created_at'            => $now,
+                        'updated_at'            => $now,
                     ]);
+                    $commId = (int) $this->db->insertID();
+                    log_audit('CREATE_COMMISSION', 'commissions', 'commission', $commId, "Generated commission for deal #{$dealId} (Rule v{$ruleVer}, Net ₹" . number_format(round($partnerCommission - $tdsAmt, 2), 2) . ')');
                     $cp = $this->db->table('channel_partners')->where('id', $partnerId)->get()->getRowArray();
                     if ($cp && ! empty($cp['user_id'])) {
-                        push_notification((int) $cp['user_id'], 'Commission Generated', 'Commission of ' . format_inr($partnerCommission) . " generated for deal #{$dealId}.", 'Success', 'deal', $dealId, '/partner/dashboard');
+                        push_notification((int) $cp['user_id'], 'Commission Generated', 'Commission of ' . format_inr($partnerCommission) . " (Rule v{$ruleVer}) generated for deal #{$dealId}.", 'Success', 'deal', $dealId, '/partner/dashboard');
+                    }
+                }
+            }
+        } elseif (in_array($stage, ['Unsuccessful', 'Deal Unsuccessful', 'On Hold', 'Deal On Hold', 'Cancelled'], true)) {
+            // Release property back to Available only if no other active/won deal holds it
+            $otherActiveDeal = $this->db->table('deals')
+                ->where('property_id', $propertyId)
+                ->where('id !=', $dealId)
+                ->whereIn('stage', ['Opportunity Created', 'Negotiation', 'Booking', 'Documentation', 'Successful', 'Deal Successful'])
+                ->get()->getRowArray();
+            if (! $otherActiveDeal) {
+                $this->db->table('properties')->where('id', $propertyId)->update(['status' => 'Available', 'updated_at' => $now]);
+            }
+
+            // Cancelled / Unsuccessful deal commission reversal
+            $activeComms = $this->db->table('commissions')->where(['deal_id' => $dealId, 'is_reversed' => 0])->get()->getResultArray();
+            foreach ($activeComms as $cm) {
+                $cp = $this->db->table('channel_partners')->where('id', $cm['channel_partner_id'])->get()->getRowArray();
+                if ($cm['payout_status'] === 'Paid') {
+                    // Paid commission requires clawback/dispute review rather than erasing financial ledger
+                    $this->db->table('commissions')->where('id', $cm['id'])->update([
+                        'dispute_status' => 'Open',
+                        'dispute_reason' => "Clawback review triggered: Deal #{$dealId} moved to {$stage} after payout.",
+                        'disputed_at'    => $now,
+                        'updated_at'     => $now,
+                    ]);
+                    log_audit('CLAWBACK_REVIEW', 'commissions', 'commission', (int) $cm['id'], "Deal #{$dealId} moved to {$stage} after commission {$cm['commission_code']} was paid; opened clawback review.");
+                    push_notification(1, 'Commission Clawback Review', "Commission {$cm['commission_code']} was already paid for deal #{$dealId} (now {$stage}).", 'Danger', 'commission', (int) $cm['id'], '/partner/portal');
+                    if ($cp && ! empty($cp['user_id'])) {
+                        push_notification((int) $cp['user_id'], 'Commission Under Review', "Deal #{$dealId} moved to {$stage}; commission {$cm['commission_code']} flagged for clawback review.", 'Warning', 'commission', (int) $cm['id'], '/partner/dashboard');
+                    }
+                } else {
+                    $reason = "Deal status changed to {$stage}";
+                    $this->db->table('commissions')->where('id', $cm['id'])->update([
+                        'is_reversed'           => 1,
+                        'reversed_at'           => $now,
+                        'reversal_reason'       => $reason,
+                        'approval_status'       => 'Rejected',
+                        'payout_request_status' => 'Rejected',
+                        'notes'                 => trim((string) ($cm['notes'] ?? '') . " | REVERSED: {$reason}"),
+                        'updated_at'            => $now,
+                    ]);
+                    log_audit('REVERSE_COMMISSION', 'commissions', 'commission', (int) $cm['id'], "Reversed unpaid commission {$cm['commission_code']} ({$reason})");
+                    if ($cp && ! empty($cp['user_id'])) {
+                        push_notification((int) $cp['user_id'], 'Commission Reversed', "Commission {$cm['commission_code']} has been reversed because deal #{$dealId} changed to {$stage}.", 'Warning', 'commission', (int) $cm['id'], '/partner/dashboard');
                     }
                 }
             }

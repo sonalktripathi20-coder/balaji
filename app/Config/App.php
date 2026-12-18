@@ -16,7 +16,7 @@ class App extends BaseConfig
      *
      * E.g., http://example.com/
      */
-    public string $baseURL = 'http://localhost/balaji-realty/public/';
+    public string $baseURL = 'http://localhost/balaji/';
 
     public function __construct()
     {

@@ -38,10 +38,12 @@ class LeadController extends BaseController
             ->join('locations loc', 'loc.id = l.preferred_location_id', 'left');
 
         $role = $this->currentRole();
-        if ($role === 'staff') {
-            $builder->where('l.assigned_staff_id', $this->currentUserId());
-        } elseif ($role === 'telecaller') {
-            $builder->where('l.assigned_telecaller_id', $this->currentUserId());
+        if (in_array($role, ['staff', 'telecaller'], true)) {
+            $uid = $this->currentUserId();
+            $builder->groupStart()
+                ->where('l.assigned_staff_id', $uid)
+                ->orWhere('l.assigned_telecaller_id', $uid)
+                ->groupEnd();
         } elseif ($role === 'channel_partner') {
             $builder->where('l.channel_partner_id', $this->getLinkedChannelPartnerId() ?? 0);
         }
@@ -73,7 +75,7 @@ class LeadController extends BaseController
         if ($mobile === '' && $email === '') {
             return $this->jsonSuccess(['duplicates' => []]);
         }
-        $builder = $this->db->table('leads')->select('id, lead_code, customer_name, mobile, email, status');
+        $builder = $this->db->table('leads')->select('id, lead_code, customer_name, mobile, email, status, channel_partner_id');
         if ($excludeId > 0) {
             $builder->where('id !=', $excludeId);
         }
@@ -85,12 +87,30 @@ class LeadController extends BaseController
             $mobile !== '' ? $builder->orWhere('LOWER(email)', $email) : $builder->where('LOWER(email)', $email);
         }
         $builder->groupEnd();
-        return $this->jsonSuccess(['duplicates' => $builder->get()->getResultArray()]);
+        $rows = $builder->get()->getResultArray();
+
+        if ($this->currentRole() === 'channel_partner') {
+            $partnerId = (int) ($this->getLinkedChannelPartnerId() ?? 0);
+            $sanitized = array_map(static function (array $r) use ($partnerId): array {
+                $owned = (int) ($r['channel_partner_id'] ?? 0) === $partnerId;
+                return [
+                    'id'          => (int) $r['id'],
+                    'lead_code'   => $r['lead_code'],
+                    'status'      => $r['status'],
+                    'owned_by_you' => $owned,
+                    'customer_name' => $owned ? $r['customer_name'] : 'Protected Existing Lead',
+                    'message'     => $owned ? 'Already submitted by you.' : 'Lead already exists under protected ownership.',
+                ];
+            }, $rows);
+            return $this->jsonSuccess(['duplicates' => $sanitized]);
+        }
+
+        return $this->jsonSuccess(['duplicates' => $rows]);
     }
 
     public function saveAjax()
     {
-        if (! has_permission('leads.create') && ! has_permission('leads.edit')) {
+        if ($this->currentRole() !== 'channel_partner' && ! has_permission('leads.create') && ! has_permission('leads.edit')) {
             return $this->jsonError('Forbidden.', 403);
         }
         $rules = [
@@ -102,6 +122,12 @@ class LeadController extends BaseController
         }
 
         $id     = (int) $this->request->getPost('id');
+        if ($id > 0) {
+            $existingLead = $this->db->table('leads')->where('id', $id)->get()->getRowArray();
+            if (! $existingLead || ! $this->canAccessLead($existingLead)) {
+                return $this->jsonError('Access Denied: You can only edit leads assigned to you.', 403);
+            }
+        }
         $mobile = trim((string) $this->request->getPost('mobile'));
         $email  = strtolower(trim((string) $this->request->getPost('email'))) ?: null;
         $now    = date('Y-m-d H:i:s');
@@ -112,6 +138,20 @@ class LeadController extends BaseController
             $dupQuery->orWhere('LOWER(email)', $email);
         }
         $dup = $dupQuery->groupEnd()->get()->getRowArray();
+
+        // Channel Partner duplicate & lead ownership protection
+        if ($this->currentRole() === 'channel_partner' && $id === 0 && $dup) {
+            $cpId = (int) ($this->getLinkedChannelPartnerId() ?? 0);
+            $isOwn = (int) ($dup['channel_partner_id'] ?? 0) === $cpId;
+            log_audit('DUPLICATE_INQUIRY_BLOCKED', 'leads', 'lead', (int) $dup['id'], "Channel partner #{$cpId} blocked from duplicate inquiry matching {$dup['lead_code']}");
+            return $this->jsonError(
+                $isOwn
+                    ? "Duplicate Inquiry Blocked: You already submitted {$dup['lead_code']} for this customer."
+                    : "Duplicate Inquiry Blocked: Customer {$mobile} is already registered under {$dup['lead_code']} (Lead ownership protected).",
+                422,
+                ['duplicate_lead_code' => $dup['lead_code']]
+            );
+        }
 
         // Auto-assignment if 'auto' or empty
         $staffId = $this->request->getPost('assigned_staff_id');
@@ -228,10 +268,14 @@ class LeadController extends BaseController
             ->select('l.*, su.full_name as staff_name, p.property_code')
             ->join('users su', 'su.id = l.assigned_staff_id', 'left')
             ->join('properties p', 'p.id = l.preferred_property_id', 'left');
-        if ($this->currentRole() === 'staff') {
-            $builder->where('l.assigned_staff_id', $this->currentUserId());
-        } elseif ($this->currentRole() === 'telecaller') {
-            $builder->where('l.assigned_telecaller_id', $this->currentUserId());
+        if (in_array($this->currentRole(), ['staff', 'telecaller'], true)) {
+            $uid = $this->currentUserId();
+            $builder->groupStart()
+                ->where('l.assigned_staff_id', $uid)
+                ->orWhere('l.assigned_telecaller_id', $uid)
+                ->groupEnd();
+        } elseif ($this->currentRole() === 'channel_partner') {
+            $builder->where('l.channel_partner_id', $this->getLinkedChannelPartnerId() ?? 0);
         }
         $leads = $builder->orderBy('l.id', 'DESC')->get()->getResultArray();
 
@@ -251,6 +295,24 @@ class LeadController extends BaseController
         ]);
     }
 
+    private function canAccessLead(array $lead): bool
+    {
+        $role = $this->currentRole();
+        if (in_array($role, ['super_admin', 'operations'], true)) {
+            return true;
+        }
+        $uid = $this->currentUserId();
+        if (in_array($role, ['staff', 'telecaller'], true)) {
+            return ((int) ($lead['assigned_staff_id'] ?? 0) === $uid)
+                || ((int) ($lead['assigned_telecaller_id'] ?? 0) === $uid)
+                || ((int) ($lead['created_by'] ?? 0) === $uid);
+        }
+        if ($role === 'channel_partner') {
+            return (int) ($lead['channel_partner_id'] ?? 0) === (int) ($this->getLinkedChannelPartnerId() ?? -1);
+        }
+        return false;
+    }
+
     public function moveStageAjax(int $id)
     {
         $stageId = (int) $this->request->getPost('stage_id');
@@ -258,6 +320,9 @@ class LeadController extends BaseController
         $stage = $this->db->table('inquiry_stages')->where('id', $stageId)->get()->getRowArray();
         if (! $lead || ! $stage) {
             return $this->jsonError('Lead or stage not found.', 404);
+        }
+        if (! $this->canAccessLead($lead)) {
+            return $this->jsonError('Access Denied: Lead is not assigned to you.', 403);
         }
 
         if ((int) $stage['requires_consent'] === 1 && get_setting('require_consent_for_opportunity', true) && $lead['consent_status'] !== 'Confirmed') {
@@ -291,6 +356,9 @@ class LeadController extends BaseController
         if (! $lead) {
             return $this->jsonError('Lead not found.', 404);
         }
+        if (! $this->canAccessLead($lead)) {
+            return $this->jsonError('Access Denied: Lead is not assigned to you.', 403);
+        }
         $channel = (string) ($this->request->getPost('channel') ?: 'WhatsApp');
         $token = $lead['consent_token'] ?: ('cns-' . bin2hex(random_bytes(8)));
         $this->db->table('leads')->where('id', $id)->update(['consent_token' => $token, 'consent_channel' => $channel]);
@@ -304,43 +372,152 @@ class LeadController extends BaseController
 
     public function addFollowupAjax(int $id)
     {
-        $now = date('Y-m-d H:i:s');
-        $scheduled = $this->request->getPost('scheduled_at') ?: $now;
+        $lead = $this->db->table('leads')->where('id', $id)->get()->getRowArray();
+        if (! $lead) {
+            return $this->jsonError('Lead not found.', 404);
+        }
+        if (! $this->canAccessLead($lead)) {
+            return $this->jsonError('Access Denied: Lead is not assigned to you.', 403);
+        }
+        $now       = date('Y-m-d H:i:s');
+        $scheduled = str_replace('T', ' ', (string) ($this->request->getPost('scheduled_at') ?: $now));
+        $ftype     = (string) ($this->request->getPost('followup_type') ?: 'Call');
+        $status    = in_array((string) $this->request->getPost('status'), ['Pending', 'Completed', 'Missed', 'Rescheduled'], true)
+            ? (string) $this->request->getPost('status')
+            : 'Pending';
+        $notes     = trim((string) $this->request->getPost('notes'));
+
         $this->db->table('followups')->insert([
-            'lead_id'      => $id,
-            'user_id'      => $this->currentUserId(),
-            'followup_type'=> (string) ($this->request->getPost('followup_type') ?: 'Call'),
-            'scheduled_at' => $scheduled,
-            'status'       => 'Pending',
-            'notes'        => trim((string) $this->request->getPost('notes')),
-            'created_at'   => $now,
-            'updated_at'   => $now,
+            'lead_id'       => $id,
+            'user_id'       => $this->currentUserId(),
+            'followup_type' => $ftype,
+            'scheduled_at'  => $scheduled,
+            'completed_at'  => $status === 'Completed' ? $now : null,
+            'status'        => $status,
+            'outcome'       => trim((string) $this->request->getPost('outcome')) ?: null,
+            'notes'         => $notes,
+            'created_at'    => $now,
+            'updated_at'    => $now,
         ]);
-        $this->db->table('leads')->where('id', $id)->update(['next_followup_at' => $scheduled, 'updated_at' => $now]);
-        return $this->jsonSuccess([], 'Follow-up scheduled.');
+        if ($status === 'Pending') {
+            $this->db->table('leads')->where('id', $id)->update(['next_followup_at' => $scheduled, 'updated_at' => $now]);
+        } else {
+            $this->db->table('leads')->where('id', $id)->update(['updated_at' => $now]);
+        }
+        log_audit('FOLLOWUP', 'leads', 'lead', $id, "Logged {$ftype} ({$status}) for {$lead['lead_code']}");
+        return $this->jsonSuccess([], $status === 'Completed' ? 'Interaction logged.' : 'Follow-up scheduled.');
     }
 
     public function addSiteVisitAjax(int $id)
     {
         $lead = $this->db->table('leads')->where('id', $id)->get()->getRowArray();
+        if (! $lead) {
+            return $this->jsonError('Lead not found.', 404);
+        }
+        if (! $this->canAccessLead($lead)) {
+            return $this->jsonError('Access Denied: Lead is not assigned to you.', 403);
+        }
         $propId = (int) ($this->request->getPost('property_id') ?: ($lead['preferred_property_id'] ?? 0));
         if (! $propId) {
             return $this->jsonError('Please select a property for the site visit.', 422);
         }
-        $now = date('Y-m-d H:i:s');
+        $now    = date('Y-m-d H:i:s');
+        $sched  = str_replace('T', ' ', (string) ($this->request->getPost('scheduled_at') ?: $now));
+        $status = (string) ($this->request->getPost('status') ?: 'Scheduled');
         $this->db->table('site_visits')->insert([
-            'lead_id'      => $id,
-            'property_id'  => $propId,
-            'customer_id'  => $lead['customer_id'] ?? null,
-            'staff_id'     => $this->currentUserId(),
-            'scheduled_at' => $this->request->getPost('scheduled_at') ?: $now,
-            'status'       => (string) ($this->request->getPost('status') ?: 'Scheduled'),
+            'lead_id'         => $id,
+            'property_id'     => $propId,
+            'customer_id'     => $lead['customer_id'] ?? null,
+            'staff_id'        => $this->currentUserId(),
+            'scheduled_at'    => $sched,
+            'visited_at'      => $status === 'Completed' ? $now : null,
+            'status'          => $status,
             'interest_rating' => (int) $this->request->getPost('interest_rating') ?: null,
-            'feedback'     => trim((string) $this->request->getPost('feedback')) ?: null,
-            'created_at'   => $now,
-            'updated_at'   => $now,
+            'feedback'        => trim((string) $this->request->getPost('feedback')) ?: null,
+            'created_at'      => $now,
+            'updated_at'      => $now,
         ]);
+        log_audit('SITE_VISIT', 'leads', 'lead', $id, "Logged site visit ({$status}) for {$lead['lead_code']}");
         return $this->jsonSuccess([], 'Site visit logged.');
+    }
+
+    public function quickUpdateAjax(int $id)
+    {
+        $lead = $this->db->table('leads')->where('id', $id)->get()->getRowArray();
+        if (! $lead) {
+            return $this->jsonError('Lead not found.', 404);
+        }
+        if (! $this->canAccessLead($lead)) {
+            return $this->jsonError('Access Denied: Lead is not assigned to you.', 403);
+        }
+        $upd = ['updated_at' => date('Y-m-d H:i:s')];
+        if ($priority = trim((string) $this->request->getPost('priority'))) {
+            if (in_array($priority, ['Hot', 'Warm', 'Cold'], true)) {
+                $upd['priority'] = $priority;
+            }
+        }
+        if ($status = trim((string) $this->request->getPost('status'))) {
+            if (in_array($status, ['Active', 'On Hold', 'Converted', 'Lost'], true)) {
+                $upd['status'] = $status;
+            }
+        }
+        if ($stageId = (int) $this->request->getPost('stage_id')) {
+            $stage = $this->db->table('inquiry_stages')->where('id', $stageId)->get()->getRowArray();
+            if ($stage) {
+                if ((int) $stage['requires_consent'] === 1 && get_setting('require_consent_for_opportunity', true) && $lead['consent_status'] !== 'Confirmed') {
+                    return $this->jsonError("Customer consent is required before moving {$lead['lead_code']} to {$stage['name']}.", 422);
+                }
+                $upd['stage_id'] = $stageId;
+                if ($stage['slug'] === 'deal-successful') {
+                    $upd['status'] = 'Converted';
+                } elseif ($stage['slug'] === 'unsuccessful') {
+                    $upd['status'] = 'Lost';
+                } elseif ($stage['slug'] === 'on-hold') {
+                    $upd['status'] = 'On Hold';
+                }
+            }
+        }
+        if (isset($_POST['remarks']) && trim((string) $this->request->getPost('remarks')) !== '') {
+            $upd['remarks'] = trim((string) $this->request->getPost('remarks'));
+        }
+        $this->db->table('leads')->where('id', $id)->update($upd);
+        log_audit('LEAD_UPDATE', 'leads', 'lead', $id, "Updated lead {$lead['lead_code']}");
+        return $this->jsonSuccess([], "Lead {$lead['lead_code']} updated.");
+    }
+
+    public function historyAjax(int $id)
+    {
+        $lead = $this->db->table('leads l')
+            ->select('l.*, s.name as stage_name, p.property_code, p.title as property_title')
+            ->join('inquiry_stages s', 's.id = l.stage_id', 'left')
+            ->join('properties p', 'p.id = l.preferred_property_id', 'left')
+            ->where('l.id', $id)->get()->getRowArray();
+        if (! $lead) {
+            return $this->jsonError('Lead not found.', 404);
+        }
+        if (! $this->canAccessLead($lead)) {
+            return $this->jsonError('Access Denied: Lead is not assigned to you.', 403);
+        }
+        $followups = $this->db->table('followups f')
+            ->select('f.*, u.full_name as actor_name')
+            ->join('users u', 'u.id = f.user_id', 'left')
+            ->where('f.lead_id', $id)->orderBy('f.id', 'DESC')->limit(20)->get()->getResultArray();
+        $calls = $this->db->table('call_logs cl')
+            ->select('cl.*, u.full_name as caller_name')
+            ->join('users u', 'u.id = cl.telecaller_id', 'left')
+            ->where('cl.lead_id', $id)->orderBy('cl.id', 'DESC')->limit(20)->get()->getResultArray();
+        $visits = $this->db->table('site_visits sv')
+            ->select('sv.*, p.property_code, u.full_name as staff_name')
+            ->join('properties p', 'p.id = sv.property_id', 'left')
+            ->join('users u', 'u.id = sv.staff_id', 'left')
+            ->where('sv.lead_id', $id)->orderBy('sv.id', 'DESC')->limit(20)->get()->getResultArray();
+
+        return $this->jsonSuccess([
+            'lead'      => $lead,
+            'followups' => $followups,
+            'calls'     => $calls,
+            'visits'    => $visits,
+        ]);
     }
 
     // Public Customer Consent / Subscription Endpoint

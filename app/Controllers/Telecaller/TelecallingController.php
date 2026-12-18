@@ -100,28 +100,29 @@ class TelecallingController extends BaseController
             'outcome'          => $outcome,
             'duration_seconds' => (int) $this->request->getPost('duration_seconds'),
             'notes'            => trim((string) $this->request->getPost('notes')) ?: null,
-            'next_callback_at' => $nextCb,
+            'next_callback_at' => $nextCb ? str_replace('T', ' ', $nextCb) : null,
             'called_at'        => $now,
             'created_at'       => $now,
         ]);
+        $callLogId = (int) $this->db->insertID();
         if ($leadId && $nextCb) {
             $nextCbSql = str_replace('T', ' ', $nextCb);
             $this->db->table('leads')->where('id', $leadId)->update(['next_followup_at' => $nextCbSql, 'updated_at' => $now]);
             $this->db->table('followups')->insert([
-                'lead_id'      => $leadId,
-                'user_id'      => $this->currentUserId(),
-                'channel'      => 'Phone Call',
-                'scheduled_at' => $nextCbSql,
-                'status'       => 'Pending',
-                'notes'        => trim((string) $this->request->getPost('notes')) ?: "Scheduled callback ({$outcome})",
-                'created_at'   => $now,
-                'updated_at'   => $now,
+                'lead_id'       => $leadId,
+                'user_id'       => $this->currentUserId(),
+                'followup_type' => 'Call',
+                'scheduled_at'  => $nextCbSql,
+                'status'        => 'Pending',
+                'notes'         => trim((string) $this->request->getPost('notes')) ?: "Scheduled callback ({$outcome})",
+                'created_at'    => $now,
+                'updated_at'    => $now,
             ]);
         }
         if ($leadId && $outcome === 'Converted') {
             $this->db->table('leads')->where('id', $leadId)->update(['status' => 'Converted', 'updated_at' => $now]);
         }
-        log_audit('CALL_LOG', 'telecalling', 'call_log', (int) $this->db->insertID(), "Logged {$outcome} call to {$phone}");
+        log_audit('CALL_LOG', 'telecalling', 'call_log', $callLogId, "Logged {$outcome} call to {$phone}");
         return $this->jsonSuccess([], "Call logged ({$outcome}).");
     }
 }

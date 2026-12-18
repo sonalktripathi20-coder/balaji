@@ -51,7 +51,7 @@ async function loadExpenses() {
             <td class="small">${BalajiERP.escapeHtml(e.property_code || 'Overhead')}</td>
             <td class="small">${BalajiERP.escapeHtml(e.expense_date)}</td>
             <td class="fw-semibold">₹${Number(e.amount).toLocaleString('en-IN')}</td>
-            <td><span class="badge bg-${e.approval_status==='Approved'?'success':(e.approval_status==='Rejected'?'danger':'warning')}-subtle text-dark">${BalajiERP.escapeHtml(e.approval_status)}</span></td>
+            <td><span class="badge bg-${e.approval_status==='Approved'?'success':(e.approval_status==='Rejected'?'danger':'warning')}-subtle text-dark">${BalajiERP.escapeHtml(e.approval_status)}</span>${e.approval_notes ? `<div class="small text-muted">${BalajiERP.escapeHtml(e.approval_notes)}</div>` : ''}</td>
             <td class="text-end text-nowrap">
                 ${canApprove && e.approval_status==='Pending' ? `<button class="btn btn-xs btn-outline-success py-0 px-2 small" onclick="decideExp(${e.id},'Approved')">Approve</button>
                 <button class="btn btn-xs btn-outline-danger py-0 px-2 small" onclick="decideExp(${e.id},'Rejected')">Reject</button>` : ''}
@@ -59,9 +59,16 @@ async function loadExpenses() {
         </tr>`).join('');
 }
 async function decideExp(id, st) {
-    const fd = new FormData(); fd.append('approval_status', st);
-    const res = await BalajiERP.request('api/expenses/' + id + '/approve', { method: 'POST', body: fd });
-    BalajiERP.toast(res.message); loadExpenses();
+    let notes = '';
+    if (st === 'Rejected') {
+        notes = prompt('Enter mandatory rejection notes:') || '';
+        if (!notes.trim()) { BalajiERP.toast('Rejection notes are required.', 'danger'); return; }
+    }
+    try {
+        const fd = new FormData(); fd.append('approval_status', st); fd.append('approval_notes', notes.trim());
+        const res = await BalajiERP.request('api/expenses/' + id + '/approve', { method: 'POST', body: fd });
+        BalajiERP.toast(res.message); loadExpenses();
+    } catch (err) { BalajiERP.toast(err.message, 'danger'); }
 }
 document.addEventListener('DOMContentLoaded', () => {
     loadExpenses();

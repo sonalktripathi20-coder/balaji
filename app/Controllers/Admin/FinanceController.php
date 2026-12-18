@@ -102,17 +102,45 @@ class FinanceController extends BaseController
         $invNo  = $prefix . '/' . $fyCode . '/' . str_pad((string) $nextId, 4, '0', STR_PAD_LEFT);
         $now    = date('Y-m-d H:i:s');
 
-        $dueDate = $this->request->getPost('due_date') ?: date('Y-m-d', strtotime('+10 days'));
-        $status  = strtotime($dueDate) < strtotime(date('Y-m-d')) ? 'Overdue' : 'Pending';
+        $dueDate    = $this->request->getPost('due_date') ?: date('Y-m-d', strtotime('+10 days'));
+        $status     = strtotime($dueDate) < strtotime(date('Y-m-d')) ? 'Overdue' : 'Pending';
+        $propId     = (int) $this->request->getPost('property_id') ?: null;
+        $agId       = (int) $this->request->getPost('agreement_id') ?: null;
+
+        // Automatically link owner_id and tenant_id so Invoices appear in Owner/Tenant Self-Service Portal
+        $ownerId  = null;
+        $tenantId = null;
+        if ($agId) {
+            $ag = $this->db->table('agreements')->select('owner_id, tenant_id, property_id')->where('id', $agId)->get()->getRowArray();
+            if ($ag) {
+                $ownerId  = $ag['owner_id'] ? (int) $ag['owner_id'] : null;
+                $tenantId = $ag['tenant_id'] ? (int) $ag['tenant_id'] : null;
+                $propId   = $propId ?: ($ag['property_id'] ? (int) $ag['property_id'] : null);
+            }
+        }
+        if (! $ownerId && $propId) {
+            $propRow = $this->db->table('properties')->select('owner_id')->where('id', $propId)->get()->getRowArray();
+            $ownerId = ! empty($propRow['owner_id']) ? (int) $propRow['owner_id'] : null;
+        }
+        if (! $ownerId) {
+            $ownRow = $this->db->table('owners')->select('id')->where('customer_id', $customerId)->get()->getRowArray();
+            $ownerId = ! empty($ownRow['id']) ? (int) $ownRow['id'] : null;
+        }
+        if (! $tenantId) {
+            $tenRow = $this->db->table('tenants')->select('id')->where('customer_id', $customerId)->get()->getRowArray();
+            $tenantId = ! empty($tenRow['id']) ? (int) $tenRow['id'] : null;
+        }
 
         $this->db->table('invoices')->insert([
             'invoice_number'  => $invNo,
             'financial_year'  => $fy,
             'category'        => (string) ($this->request->getPost('category') ?: 'Rental Invoice'),
             'deal_id'         => (int) $this->request->getPost('deal_id') ?: null,
-            'agreement_id'    => (int) $this->request->getPost('agreement_id') ?: null,
-            'property_id'     => (int) $this->request->getPost('property_id') ?: null,
+            'agreement_id'    => $agId,
+            'property_id'     => $propId,
             'customer_id'     => $customerId,
+            'owner_id'        => $ownerId,
+            'tenant_id'       => $tenantId,
             'issue_date'      => $this->request->getPost('issue_date') ?: date('Y-m-d'),
             'due_date'        => $dueDate,
             'subtotal'        => $subtotal,
@@ -153,11 +181,21 @@ class FinanceController extends BaseController
         if (! $inv) {
             return $this->jsonError('Invoice not found.', 404);
         }
+        if ($inv['status'] === 'Cancelled') {
+            return $this->jsonError('Cannot record payment against a Cancelled invoice.', 422);
+        }
         if ($amount <= 0) {
             return $this->jsonError('Payment amount must be greater than zero.', 422);
         }
         if (! $isRefund && $amount > ((float) $inv['balance_amount'] + 0.01)) {
             return $this->jsonError('Payment exceeds outstanding invoice balance (' . format_inr($inv['balance_amount']) . ').', 422);
+        }
+        $ref = trim((string) $this->request->getPost('reference_number')) ?: null;
+        if ($ref !== null) {
+            $dupPay = $this->db->table('payments')->where('reference_number', $ref)->get()->getRowArray();
+            if ($dupPay) {
+                return $this->jsonError("Duplicate Payment Reference Blocked: '{$ref}' is already recorded on receipt {$dupPay['receipt_number']}.", 422);
+            }
         }
 
         $now = date('Y-m-d H:i:s');
@@ -171,11 +209,9 @@ class FinanceController extends BaseController
             'amount'                => $amount,
             'is_advance'            => (int) $this->request->getPost('is_advance') === 1 ? 1 : 0,
             'is_refund'             => $isRefund,
-            'reference_number'      => trim((string) $this->request->getPost('reference_number')) ?: null,
+            'reference_number'      => $ref,
             'bank_name'             => trim((string) $this->request->getPost('bank_name')) ?: null,
-            'reconciliation_status' => 'Reconciled',
-            'reconciled_by'         => $this->currentUserId(),
-            'reconciled_at'         => $now,
+            'reconciliation_status' => 'Unreconciled',
             'notes'                 => trim((string) $this->request->getPost('notes')) ?: null,
             'recorded_by'           => $this->currentUserId(),
             'created_at'            => $now,
@@ -224,6 +260,12 @@ class FinanceController extends BaseController
         if (! $inv) {
             throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound('Invoice not found');
         }
+        if ($this->currentRole() === 'owner' && (int) $inv['owner_id'] !== (int) $this->getLinkedOwnerId()) {
+            return $this->denyAccess('Access denied to this invoice.');
+        }
+        if ($this->currentRole() === 'tenant' && (int) $inv['tenant_id'] !== (int) $this->getLinkedTenantId()) {
+            return $this->denyAccess('Access denied to this invoice.');
+        }
         $items = $this->db->table('invoice_items')->where('invoice_id', $id)->get()->getResultArray();
         $html = view('pdf/invoice', [
             'inv'         => $inv,
@@ -238,13 +280,19 @@ class FinanceController extends BaseController
     public function receiptPdf(int $id)
     {
         $pm = $this->db->table('payments pm')
-            ->select('pm.*, i.invoice_number, i.total_amount, i.balance_amount, c.full_name as customer_name, pt.name as payment_mode')
+            ->select('pm.*, i.invoice_number, i.total_amount, i.balance_amount, i.owner_id, i.tenant_id, c.full_name as customer_name, pt.name as payment_mode')
             ->join('invoices i', 'i.id = pm.invoice_id')
             ->join('customers c', 'c.id = pm.customer_id')
             ->join('payment_types pt', 'pt.id = pm.payment_type_id', 'left')
             ->where('pm.id', $id)->get()->getRowArray();
         if (! $pm) {
             throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound('Receipt not found');
+        }
+        if ($this->currentRole() === 'owner' && (int) $pm['owner_id'] !== (int) $this->getLinkedOwnerId()) {
+            return $this->denyAccess('Access denied to this receipt.');
+        }
+        if ($this->currentRole() === 'tenant' && (int) $pm['tenant_id'] !== (int) $this->getLinkedTenantId()) {
+            return $this->denyAccess('Access denied to this receipt.');
         }
         $html = view('pdf/receipt', ['pm' => $pm, 'companyName' => get_setting('company_name', 'Balaji Realty')]);
         return (new ExportService())->streamPdf($html, $pm['receipt_number'] . '.pdf');
@@ -325,19 +373,89 @@ class FinanceController extends BaseController
         return $this->jsonSuccess(['id' => $id], "Expense {$code} saved.");
     }
 
+    public function reconcilePaymentAjax(int $id)
+    {
+        if (! has_permission('payments.record') && ! in_array($this->currentRole(), ['super_admin', 'operations'], true)) {
+            return $this->jsonError('Forbidden.', 403);
+        }
+        $pm = $this->db->table('payments')->where('id', $id)->get()->getRowArray();
+        if (! $pm) {
+            return $this->jsonError('Payment receipt not found.', 404);
+        }
+        if ((int) ($pm['recorded_by'] ?? 0) === $this->currentUserId()) {
+            return $this->jsonError('Maker-Checker Violation: Payment reconciliation must be verified by another authorized user.', 403);
+        }
+        $now = date('Y-m-d H:i:s');
+        $this->db->table('payments')->where('id', $id)->update([
+            'reconciliation_status' => 'Reconciled',
+            'reconciled_by'         => $this->currentUserId(),
+            'reconciled_at'         => $now,
+            'updated_at'            => $now,
+        ]);
+        log_audit('RECONCILE_PAYMENT', 'payments', 'payment', $id, "Reconciled receipt {$pm['receipt_number']}");
+        return $this->jsonSuccess([], "Receipt {$pm['receipt_number']} reconciled.");
+    }
+
+    public function cancelInvoiceAjax(int $id)
+    {
+        if (! in_array($this->currentRole(), ['super_admin', 'operations'], true) && ! has_permission('invoices.create')) {
+            return $this->jsonError('Forbidden.', 403);
+        }
+        $inv = $this->db->table('invoices')->where('id', $id)->get()->getRowArray();
+        if (! $inv) {
+            return $this->jsonError('Invoice not found.', 404);
+        }
+        if ($inv['status'] === 'Cancelled') {
+            return $this->jsonError("Invoice {$inv['invoice_number']} is already Cancelled.", 422);
+        }
+        if ((float) $inv['paid_amount'] > 0) {
+            return $this->jsonError('Cannot cancel invoice with payments recorded (' . format_inr($inv['paid_amount']) . '). Process refund first.', 422);
+        }
+        if ((int) ($inv['created_by'] ?? 0) === $this->currentUserId()) {
+            return $this->jsonError('Maker-Checker Violation: Invoice cancellation must be authorized by a different user than the invoice creator.', 403);
+        }
+        $reason = trim((string) $this->request->getPost('cancellation_reason'));
+        if (mb_strlen($reason) < 5) {
+            return $this->jsonError('Mandatory cancellation reason (at least 5 characters) is required.', 422);
+        }
+        $now = date('Y-m-d H:i:s');
+        $this->db->table('invoices')->where('id', $id)->update([
+            'status'              => 'Cancelled',
+            'balance_amount'      => 0,
+            'cancelled_by'        => $this->currentUserId(),
+            'cancelled_at'        => $now,
+            'cancellation_reason' => $reason,
+            'updated_at'          => $now,
+        ]);
+        log_audit('CANCEL_INVOICE', 'invoices', 'invoice', $id, "Cancelled invoice {$inv['invoice_number']}: {$reason}");
+        return $this->jsonSuccess([], "Invoice {$inv['invoice_number']} cancelled.");
+    }
+
     public function approveExpenseAjax(int $id)
     {
         if (! has_permission('expenses.approve')) {
             return $this->jsonError('Only authorized approvers can approve/reject expenses.', 403);
         }
+        $exp = $this->db->table('expenses')->where('id', $id)->get()->getRowArray();
+        if (! $exp) {
+            return $this->jsonError('Expense record not found.', 404);
+        }
+        if ((int) ($exp['created_by'] ?? 0) === $this->currentUserId()) {
+            return $this->jsonError('Maker-Checker Violation: You cannot approve or reject an expense you submitted yourself.', 403);
+        }
         $status = $this->request->getPost('approval_status') === 'Rejected' ? 'Rejected' : 'Approved';
+        $notes  = trim((string) $this->request->getPost('approval_notes'));
+        if ($status === 'Rejected' && $notes === '') {
+            return $this->jsonError('Mandatory rejection notes are required when rejecting an expense.', 422);
+        }
         $this->db->table('expenses')->where('id', $id)->update([
             'approval_status' => $status,
+            'approval_notes'  => $notes ?: null,
             'approved_by'     => $this->currentUserId(),
             'approved_at'     => date('Y-m-d H:i:s'),
             'updated_at'      => date('Y-m-d H:i:s'),
         ]);
-        log_audit(strtoupper($status), 'expenses', 'expense', $id, "Marked expense #{$id} as {$status}");
+        log_audit(strtoupper($status), 'expenses', 'expense', $id, "Marked expense {$exp['expense_code']} as {$status}" . ($notes ? ": {$notes}" : ''));
         return $this->jsonSuccess([], "Expense {$status}.");
     }
 

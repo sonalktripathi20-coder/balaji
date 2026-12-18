@@ -51,10 +51,20 @@ class AgreementController extends BaseController
         $now  = date('Y-m-d H:i:s');
         $type = (string) ($this->request->getPost('agreement_type') ?: 'Leave & License');
         $tpl  = (string) ($this->request->getPost('template_name') ?: 'Standard Residential Leave & License');
-        $rent = (float) $this->request->getPost('monthly_rent');
-        $dep  = (float) $this->request->getPost('security_deposit');
+        $rent  = (float) $this->request->getPost('monthly_rent');
+        $dep   = (float) $this->request->getPost('security_deposit');
         $start = $this->request->getPost('start_date') ?: date('Y-m-d');
         $end   = $this->request->getPost('end_date') ?: null;
+
+        if ($end && strtotime($end) <= strtotime($start)) {
+            return $this->jsonError('Agreement end date must be after start date.', 422);
+        }
+        if ($type !== 'Sale Agreement') {
+            $conflict = $this->db->table('agreements')->where('property_id', $propId)->whereIn('status', ['Active', 'Expiring Soon'])->get()->getRowArray();
+            if ($conflict) {
+                return $this->jsonError("Property {$prop['property_code']} already has an active agreement ({$conflict['agreement_code']}). Renew or terminate it first.", 422);
+            }
+        }
 
         $termsHtml = "<p><strong>{$tpl}</strong> executed for property <strong>{$prop['property_code']} - {$prop['title']}</strong> starting {$start}" . ($end ? " until {$end}" : '') . ". Monthly Rent: " . format_inr($rent) . ", Security Deposit: " . format_inr($dep) . ".</p>";
 
@@ -157,7 +167,14 @@ class AgreementController extends BaseController
 
     public function runExpiryAlertsAjax()
     {
-        $intervals = [60, 45, 30, 15, 7];
+        $rawIntervals = get_setting('expiry_alert_days', [60, 45, 30, 15, 7]);
+        $intervals    = is_array($rawIntervals) ? array_map('intval', $rawIntervals) : array_map('intval', explode(',', (string) $rawIntervals));
+        if (empty($intervals)) {
+            $intervals = [60, 45, 30, 15, 7];
+        }
+        rsort($intervals);
+        $maxWindow = max($intervals);
+
         $rows = $this->db->table('agreements a')
             ->select('a.*, p.property_code, p.title as property_title, o.user_id as owner_user_id, t.user_id as tenant_user_id')
             ->join('properties p', 'p.id = a.property_id')
@@ -170,28 +187,30 @@ class AgreementController extends BaseController
         $sentCount = 0;
         foreach ($rows as $ag) {
             $daysLeft = (int) floor((strtotime($ag['end_date']) - strtotime(date('Y-m-d'))) / 86400);
-            if ($daysLeft < 0 || $daysLeft > 60) {
+            if ($daysLeft < 0 || $daysLeft > $maxWindow) {
                 continue;
             }
             $this->db->table('agreements')->where('id', $ag['id'])->update(['status' => 'Expiring Soon']);
             foreach ($intervals as $d) {
                 $col = "alert_{$d}_sent";
-                if ($daysLeft <= $d && empty($ag[$col])) {
+                if ($daysLeft <= $d && (! array_key_exists($col, $ag) || empty($ag[$col]))) {
                     $msg = "Agreement {$ag['agreement_code']} ({$ag['property_code']}) expires in {$daysLeft} days on {$ag['end_date']}.";
                     if (! empty($ag['owner_user_id'])) {
-                        push_notification((int) $ag['owner_user_id'], "{$d}-Day Expiry Alert (Owner)", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/owner/dashboard', 'WhatsApp', 'Demo Queued');
+                        push_notification((int) $ag['owner_user_id'], "{$d}-Day Expiry Alert (Owner)", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/portal', 'WhatsApp', 'Demo Queued');
                     }
                     if (! empty($ag['tenant_user_id'])) {
-                        push_notification((int) $ag['tenant_user_id'], "{$d}-Day Expiry Alert (Tenant)", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/tenant/dashboard', 'WhatsApp', 'Demo Queued');
+                        push_notification((int) $ag['tenant_user_id'], "{$d}-Day Expiry Alert (Tenant)", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/portal', 'WhatsApp', 'Demo Queued');
                     }
                     push_notification(1, "Agreement Expiry ({$d}d): {$ag['agreement_code']}", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/agreements');
-                    $this->db->table('agreements')->where('id', $ag['id'])->update([$col => 1]);
+                    if (array_key_exists($col, $ag)) {
+                        $this->db->table('agreements')->where('id', $ag['id'])->update([$col => 1]);
+                    }
                     $sentCount++;
                     break;
                 }
             }
         }
-        return $this->jsonSuccess(['alerts_dispatched' => $sentCount], "Expiry check completed. {$sentCount} threshold alert(s) dispatched (Demo Mode for external channels).");
+        return $this->jsonSuccess(['alerts_dispatched' => $sentCount, 'intervals' => $intervals], "Expiry check completed across intervals (" . implode('/', $intervals) . " days). {$sentCount} alert(s) dispatched.");
     }
 
     public function pdf(int $id)
@@ -206,6 +225,12 @@ class AgreementController extends BaseController
             ->where('a.id', $id)->get()->getRowArray();
         if (! $ag) {
             throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound('Agreement not found');
+        }
+        if ($this->currentRole() === 'owner' && (int) $ag['owner_id'] !== (int) $this->getLinkedOwnerId()) {
+            return $this->denyAccess('Access denied to this agreement.');
+        }
+        if ($this->currentRole() === 'tenant' && (int) $ag['tenant_id'] !== (int) $this->getLinkedTenantId()) {
+            return $this->denyAccess('Access denied to this agreement.');
         }
         $html = view('pdf/agreement', ['ag' => $ag, 'companyName' => get_setting('company_name', 'Balaji Realty')]);
         return (new ExportService())->streamPdf($html, $ag['agreement_code'] . '.pdf');

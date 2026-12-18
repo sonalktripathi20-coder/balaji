@@ -36,6 +36,7 @@ if (! function_exists('is_module_enabled')) {
                     }
                 }
             } catch (\Throwable $e) {
+                log_message('error', 'is_module_enabled DB error: ' . $e->getMessage());
             }
         }
         if (array_key_exists($moduleSlug, $modCache)) {
@@ -87,6 +88,7 @@ if (! function_exists('effective_permissions')) {
             $permCache[$key] = array_values($set);
             return $permCache[$key];
         } catch (\Throwable $e) {
+            log_message('error', 'effective_permissions DB error: ' . $e->getMessage());
             return session('auth_permissions') ?? [];
         }
     }

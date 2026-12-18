@@ -60,7 +60,7 @@
                     <div class="list-group-item px-0 py-1 d-flex justify-content-between align-items-center small">
                         <div>
                             <strong><?= esc($fc['lead_code']) ?> &middot; <?= esc($fc['customer_name']) ?></strong>
-                            <div class="text-muted"><?= esc($fc['mobile']) ?> &middot; <?= esc($fc['notes'] ?: $fc['channel']) ?></div>
+                            <div class="text-muted"><?= esc($fc['mobile']) ?> &middot; <?= esc($fc['notes'] ?: ($fc['followup_type'] ?? 'Call')) ?></div>
                         </div>
                         <span class="badge bg-<?= strtotime($fc['scheduled_at']) < time() && $fc['status'] === 'Pending' ? 'danger' : 'primary' ?>-subtle text-dark">
                             <?= esc(date('d M H:i', strtotime($fc['scheduled_at']))) ?>

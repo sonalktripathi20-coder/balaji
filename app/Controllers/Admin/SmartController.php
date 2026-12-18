@@ -71,6 +71,10 @@ class SmartController extends BaseController
 
     public function runAutomationAjax()
     {
+        if (! get_setting('enable_auto_reminders', true)) {
+            return $this->jsonSuccess(['lead_reminders' => 0, 'agreement_alerts' => 0, 'overdue_tasks' => 0], 'Reminder automation is currently disabled in Platform Settings.');
+        }
+
         $db   = $this->db;
         $now  = date('Y-m-d H:i:s');
         $hrs  = (int) get_setting('lead_inactivity_hours', 48);
@@ -92,8 +96,15 @@ class SmartController extends BaseController
             $leadReminders++;
         }
 
-        // 2. Agreement expiry alerts (60, 45, 30, 15, 7 days)
-        $intervals = [60, 45, 30, 15, 7];
+        // 2. Agreement expiry alerts using configurable intervals from system_settings
+        $rawIntervals = get_setting('expiry_alert_days', [60, 45, 30, 15, 7]);
+        $intervals    = is_array($rawIntervals) ? array_map('intval', $rawIntervals) : array_map('intval', explode(',', (string) $rawIntervals));
+        if (empty($intervals)) {
+            $intervals = [60, 45, 30, 15, 7];
+        }
+        rsort($intervals);
+        $maxWindow = max($intervals);
+
         $agRows = $db->table('agreements a')
             ->select('a.*, p.property_code, o.user_id as owner_user_id, t.user_id as tenant_user_id')
             ->join('properties p', 'p.id = a.property_id')
@@ -105,13 +116,13 @@ class SmartController extends BaseController
         $agCount = 0;
         foreach ($agRows as $ag) {
             $daysLeft = (int) floor((strtotime($ag['end_date']) - strtotime(date('Y-m-d'))) / 86400);
-            if ($daysLeft < 0 || $daysLeft > 60) {
+            if ($daysLeft < 0 || $daysLeft > $maxWindow) {
                 continue;
             }
             $db->table('agreements')->where('id', $ag['id'])->update(['status' => 'Expiring Soon']);
             foreach ($intervals as $d) {
                 $col = "alert_{$d}_sent";
-                if ($daysLeft <= $d && empty($ag[$col])) {
+                if ($daysLeft <= $d && (! array_key_exists($col, $ag) || empty($ag[$col]))) {
                     $msg = "Agreement {$ag['agreement_code']} ({$ag['property_code']}) expires in {$daysLeft} days on {$ag['end_date']}.";
                     if (! empty($ag['owner_user_id'])) {
                         push_notification((int) $ag['owner_user_id'], "{$d}-Day Expiry Alert", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/portal', 'WhatsApp', 'Demo Queued');
@@ -120,18 +131,30 @@ class SmartController extends BaseController
                         push_notification((int) $ag['tenant_user_id'], "{$d}-Day Expiry Alert", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/portal', 'WhatsApp', 'Demo Queued');
                     }
                     push_notification(1, "Agreement Expiry ({$d}d): {$ag['agreement_code']}", $msg, 'Expiry', 'agreement', (int) $ag['id'], '/agreements');
-                    $db->table('agreements')->where('id', $ag['id'])->update([$col => 1]);
+                    if (array_key_exists($col, $ag)) {
+                        $db->table('agreements')->where('id', $ag['id'])->update([$col => 1]);
+                    }
                     $agCount++;
                     break;
                 }
             }
         }
 
-        log_audit('AUTOMATION_RUN', 'smart', 'automation', null, "Dispatched {$leadReminders} follow-up reminders & {$agCount} agreement expiry alerts");
+        // 3. Flag overdue tasks cleanly in MySQL
+        $overdueCount = 0;
+        $pastTasks = $db->table('tasks')->whereIn('status', ['Pending', 'In Progress'])->where('deadline <', $now)->get()->getResultArray();
+        foreach ($pastTasks as $pt) {
+            $db->table('tasks')->where('id', $pt['id'])->update(['status' => 'Overdue', 'updated_at' => $now]);
+            push_notification((int) $pt['assigned_to'], "Task Overdue: {$pt['task_code']}", "Task '{$pt['title']}' has passed its deadline.", 'Alert', 'task', (int) $pt['id'], '/tasks');
+            $overdueCount++;
+        }
+
+        log_audit('AUTOMATION_RUN', 'smart', 'automation', null, "Dispatched {$leadReminders} follow-up reminders, {$agCount} agreement expiry alerts, {$overdueCount} overdue task flags");
         return $this->jsonSuccess([
             'lead_reminders'   => $leadReminders,
             'agreement_alerts' => $agCount,
-        ], "Automation complete: {$leadReminders} lead follow-up reminder(s) and {$agCount} expiry alert(s) sent.");
+            'overdue_tasks'    => $overdueCount,
+        ], "Automation complete: {$leadReminders} lead reminder(s), {$agCount} expiry alert(s) and {$overdueCount} overdue task(s) flagged.");
     }
 
     public function chatPage()
@@ -352,5 +375,18 @@ class SmartController extends BaseController
             ->where('is_read', 0)
             ->update(['is_read' => 1, 'read_at' => date('Y-m-d H:i:s')]);
         return $this->jsonSuccess([], 'All notifications marked read.');
+    }
+
+    public function markSingleNotificationRead(int $id)
+    {
+        $row = $this->db->table('notifications')->where('id', $id)->get()->getRowArray();
+        if (! $row || (int) $row['user_id'] !== $this->currentUserId()) {
+            return $this->jsonError('Notification not found or access denied.', 403);
+        }
+        $this->db->table('notifications')->where(['id' => $id, 'user_id' => $this->currentUserId()])->update([
+            'is_read' => 1,
+            'read_at' => date('Y-m-d H:i:s'),
+        ]);
+        return $this->jsonSuccess([], 'Notification marked as read.');
     }
 }

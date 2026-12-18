@@ -3,7 +3,7 @@
 <div class="erp-card p-3 mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
     <div class="d-flex flex-wrap gap-2">
         <select id="invStatusFilter" class="form-select form-select-sm" style="width:160px;">
-            <option value="">All Status</option><option>Paid</option><option>Partially Paid</option><option>Pending</option><option>Overdue</option><option>Refunded</option>
+            <option value="">All Status</option><option>Paid</option><option>Partially Paid</option><option>Pending</option><option>Overdue</option><option>Cancelled</option><option>Refunded</option>
         </select>
         <select id="invCatFilter" class="form-select form-select-sm" style="width:180px;">
             <option value="">All Categories</option><option>Rental Invoice</option><option>Property Sale Invoice</option><option>Maintenance Invoice</option><option>Service Invoice</option><option>Other Charges</option>
@@ -115,10 +115,11 @@ async function loadInvoices() {
             <td>₹${Number(i.total_amount).toLocaleString('en-IN')}</td>
             <td class="text-success">₹${Number(i.paid_amount).toLocaleString('en-IN')}</td>
             <td class="fw-semibold text-danger">₹${Number(i.balance_amount).toLocaleString('en-IN')}</td>
-            <td><span class="badge bg-${i.status==='Paid'?'success':(i.status==='Overdue'?'danger':'warning')}-subtle text-dark">${BalajiERP.escapeHtml(i.status)}</span></td>
+            <td><span class="badge bg-${i.status==='Paid'?'success':(i.status==='Overdue'||i.status==='Cancelled'?'danger':'warning')}-subtle text-dark">${BalajiERP.escapeHtml(i.status)}</span></td>
             <td class="text-end text-nowrap">
                 <a href="${BalajiERP.url('invoices/pdf/' + i.id)}" class="btn btn-xs btn-outline-primary py-0 px-2 small"><i class="bi bi-file-pdf"></i> PDF</a>
-                ${Number(i.balance_amount) > 0 ? `<button class="btn btn-xs btn-outline-success py-0 px-2 small" onclick="openPayModal(${i.id}, '${BalajiERP.escapeHtml(i.invoice_number)}', ${i.balance_amount})">Pay</button>` : ''}
+                ${Number(i.balance_amount) > 0 && i.status !== 'Cancelled' ? `<button class="btn btn-xs btn-outline-success py-0 px-2 small" onclick="openPayModal(${i.id}, '${BalajiERP.escapeHtml(i.invoice_number)}', ${i.balance_amount})">Pay</button>` : ''}
+                ${Number(i.paid_amount) === 0 && i.status !== 'Cancelled' ? `<button class="btn btn-xs btn-outline-danger py-0 px-2 small" onclick="cancelInv(${i.id}, '${BalajiERP.escapeHtml(i.invoice_number)}')">Cancel</button>` : ''}
             </td>
         </tr>`).join('') : '<tr><td colspan="8" class="text-center text-muted py-4">No invoices found.</td></tr>';
 }
@@ -133,9 +134,27 @@ async function loadPayments() {
             <td class="small">${BalajiERP.escapeHtml(pm.payment_mode || '-')} (${BalajiERP.escapeHtml(pm.reference_number || '-')})</td>
             <td class="small">${BalajiERP.escapeHtml(pm.payment_date)}</td>
             <td class="fw-semibold">₹${Number(pm.amount).toLocaleString('en-IN')}</td>
-            <td><span class="badge bg-success-subtle text-success">${BalajiERP.escapeHtml(pm.reconciliation_status)}</span></td>
-            <td class="text-end"><a href="${BalajiERP.url('payments/receipt/' + pm.id)}" class="btn btn-xs btn-outline-primary py-0 px-2 small"><i class="bi bi-file-pdf"></i></a></td>
+            <td><span class="badge bg-${pm.reconciliation_status==='Reconciled'?'success':'warning'}-subtle text-dark">${BalajiERP.escapeHtml(pm.reconciliation_status)}</span></td>
+            <td class="text-end text-nowrap">
+                <a href="${BalajiERP.url('payments/receipt/' + pm.id)}" class="btn btn-xs btn-outline-primary py-0 px-2 small"><i class="bi bi-file-pdf"></i></a>
+                ${pm.reconciliation_status !== 'Reconciled' ? `<button class="btn btn-xs btn-outline-success py-0 px-2 small" onclick="reconcilePay(${pm.id})">Reconcile</button>` : ''}
+            </td>
         </tr>`).join('');
+}
+async function cancelInv(id, invNo) {
+    const reason = prompt(`Enter mandatory cancellation reason for ${invNo}:`);
+    if (!reason || reason.trim().length < 5) { if (reason !== null) BalajiERP.toast('Cancellation reason must be at least 5 characters.', 'danger'); return; }
+    try {
+        const fd = new FormData(); fd.append('cancellation_reason', reason.trim());
+        const res = await BalajiERP.request(`api/invoices/${id}/cancel`, { method: 'POST', body: fd });
+        BalajiERP.toast(res.message); loadInvoices();
+    } catch (err) { BalajiERP.toast(err.message, 'danger'); }
+}
+async function reconcilePay(id) {
+    try {
+        const res = await BalajiERP.request(`api/payments/${id}/reconcile`, { method: 'POST', body: new FormData() });
+        BalajiERP.toast(res.message); loadPayments();
+    } catch (err) { BalajiERP.toast(err.message, 'danger'); }
 }
 function openPayModal(id, invNo, bal) {
     document.getElementById('pm_inv_id').value = id;

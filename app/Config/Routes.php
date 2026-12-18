@@ -5,9 +5,9 @@ use CodeIgniter\Router\RouteCollection;
 /** @var RouteCollection $routes */
 $routes->get('/', 'Home::index');
 
-// Authentication & Public Endpoints
+// Authentication & Public Endpoints (Single Unified Login Page)
 $routes->get('login', 'Auth\LoginController::index');
-$routes->get('login/(:segment)', 'Auth\LoginController::index/$1');
+$routes->get('login/(:segment)', static fn () => redirect()->to(base_url('login')));
 $routes->post('login', 'Auth\LoginController::authenticate');
 $routes->get('logout', 'Auth\LoginController::logout');
 
@@ -37,6 +37,7 @@ $routes->group('api', ['filter' => 'auth'], static function ($routes) {
     $routes->get('masters/dependent', 'Admin\MasterController::dependentOptions');
     $routes->get('smart/match', 'Admin\SmartController::matchAjax');
     $routes->post('notifications/mark-read', 'Admin\SmartController::markNotificationsRead');
+    $routes->post('notifications/(:num)/read', 'Admin\SmartController::markSingleNotificationRead/$1');
 });
 $routes->get('smart/matcher', 'Admin\SmartController::matcher', ['filter' => 'perm:properties.view']);
 
@@ -82,9 +83,15 @@ $routes->group('', ['filter' => 'role:super_admin'], static function ($routes) {
 // Operations Verification & Status Endpoints
 $routes->group('', ['filter' => 'role:super_admin,operations'], static function ($routes) {
     $routes->post('api/operations/verify-partner-kyc/(:num)', 'Operations\DashboardController::verifyPartnerKycAjax/$1');
+    $routes->post('api/operations/staff-kyc-upload/(:num)', 'Operations\DashboardController::uploadStaffKycAjax/$1');
     $routes->post('api/operations/verify-staff-kyc/(:num)', 'Operations\DashboardController::verifyStaffKycAjax/$1');
     $routes->post('api/operations/verify-prop-doc/(:num)', 'Operations\DashboardController::verifyPropertyDocAjax/$1');
+    $routes->post('api/operations/verify-ownership/(:num)', 'Operations\DashboardController::verifyPropertyOwnershipAjax/$1');
     $routes->post('api/operations/property-status/(:num)', 'Operations\DashboardController::updatePropertyStatusAjax/$1');
+    $routes->post('api/operations/possession-form', 'Operations\DashboardController::savePossessionAjax');
+    $routes->post('api/operations/possession/(:num)/approve', 'Operations\DashboardController::approvePossessionAjax/$1');
+    $routes->get('operations/possession-pdf/(:num)', 'Operations\DashboardController::handoverCertificatePdf/$1');
+    $routes->get('api/operations/audit-history/(:segment)/(:num)', 'Operations\DashboardController::auditHistoryAjax/$1/$2');
 });
 
 // Properties (Enforced dynamically via PermissionFilter)
@@ -113,6 +120,8 @@ $routes->get('api/leads', 'Admin\LeadController::listAjax', ['filter' => 'perm:l
 $routes->get('api/leads/check-duplicate', 'Admin\LeadController::checkDuplicateAjax', ['filter' => 'perm:leads.view|leads.create']);
 $routes->post('api/leads/save', 'Admin\LeadController::saveAjax', ['filter' => 'perm:leads.create|leads.edit']);
 $routes->post('api/leads/(:num)/move-stage', 'Admin\LeadController::moveStageAjax/$1', ['filter' => 'perm:leads.edit']);
+$routes->post('api/leads/(:num)/quick-update', 'Admin\LeadController::quickUpdateAjax/$1', ['filter' => 'perm:leads.edit']);
+$routes->get('api/leads/(:num)/history', 'Admin\LeadController::historyAjax/$1', ['filter' => 'perm:leads.view']);
 $routes->post('api/leads/(:num)/consent-invite', 'Admin\LeadController::sendConsentInviteAjax/$1', ['filter' => 'perm:leads.edit']);
 $routes->post('api/leads/(:num)/followup', 'Admin\LeadController::addFollowupAjax/$1', ['filter' => 'perm:leads.edit|telecalling.log_call']);
 $routes->post('api/leads/(:num)/site-visit', 'Admin\LeadController::addSiteVisitAjax/$1', ['filter' => 'perm:leads.edit']);
@@ -143,8 +152,10 @@ $routes->get('agreements/pdf/(:num)', 'Admin\AgreementController::pdf/$1', ['fil
 $routes->get('invoices', 'Admin\FinanceController::invoices', ['filter' => 'perm:invoices.view']);
 $routes->get('api/invoices', 'Admin\FinanceController::listInvoicesAjax', ['filter' => 'perm:invoices.view']);
 $routes->post('api/invoices/save', 'Admin\FinanceController::saveInvoiceAjax', ['filter' => 'perm:invoices.create']);
+$routes->post('api/invoices/(:num)/cancel', 'Admin\FinanceController::cancelInvoiceAjax/$1', ['filter' => 'role:super_admin,operations']);
 $routes->get('api/payments', 'Admin\FinanceController::listPaymentsAjax', ['filter' => 'perm:payments.view|invoices.view']);
 $routes->post('api/payments/record', 'Admin\FinanceController::recordPaymentAjax', ['filter' => 'perm:payments.record']);
+$routes->post('api/payments/(:num)/reconcile', 'Admin\FinanceController::reconcilePaymentAjax/$1', ['filter' => 'role:super_admin,operations']);
 $routes->get('invoices/pdf/(:num)', 'Admin\FinanceController::invoicePdf/$1', ['filter' => 'role:super_admin,operations,staff,owner,tenant']);
 $routes->get('payments/receipt/(:num)', 'Admin\FinanceController::receiptPdf/$1', ['filter' => 'role:super_admin,operations,staff,owner,tenant']);
 
@@ -164,18 +175,22 @@ $routes->get('api/tasks', 'Admin\TaskController::listAjax', ['filter' => 'perm:t
 $routes->get('api/tasks/(:num)', 'Admin\TaskController::detailsAjax/$1', ['filter' => 'perm:tasks.view']);
 $routes->post('api/tasks/save', 'Admin\TaskController::saveAjax', ['filter' => 'perm:tasks.create|tasks.view']);
 $routes->post('api/tasks/(:num)/status', 'Admin\TaskController::updateStatusAjax/$1', ['filter' => 'perm:tasks.update|tasks.view']);
+$routes->post('api/tasks/(:num)/request-reassign', 'Admin\TaskController::requestReassignmentAjax/$1', ['filter' => 'perm:tasks.update|tasks.view']);
 $routes->post('api/tasks/(:num)/review', 'Admin\TaskController::reviewTaskAjax/$1', ['filter' => 'role:super_admin,operations']);
 $routes->post('api/tasks/escalate', 'Admin\TaskController::runEscalationAjax', ['filter' => 'perm:tasks.escalate']);
 
 $routes->get('inspections', 'Operations\InspectionController::index', ['filter' => 'perm:inspections.view']);
 $routes->get('api/inspections', 'Operations\InspectionController::listAjax', ['filter' => 'perm:inspections.view']);
 $routes->post('api/inspections/save', 'Operations\InspectionController::saveAjax', ['filter' => 'perm:inspections.create|inspections.edit']);
+$routes->post('api/inspections/(:num)/reinspect', 'Operations\InspectionController::reinspectionAjax/$1', ['filter' => 'perm:inspections.create|inspections.edit']);
+$routes->get('inspections/pdf/(:num)', 'Operations\InspectionController::reportPdf/$1', ['filter' => 'perm:inspections.view']);
 
 $routes->group('', ['filter' => 'auth'], static function ($routes) {
     $routes->get('maintenance', 'Admin\TaskController::maintenance');
     $routes->get('api/maintenance', 'Admin\TaskController::listMaintenanceAjax');
     $routes->post('api/maintenance/save', 'Admin\TaskController::saveMaintenanceAjax');
     $routes->post('api/maintenance/(:num)/update', 'Admin\TaskController::updateMaintenanceAjax/$1');
+    $routes->post('api/maintenance/(:num)/confirm', 'Admin\TaskController::confirmMaintenanceAjax/$1');
 });
 
 // Channel Partners & Tenant Portal Actions
@@ -183,7 +198,13 @@ $routes->group('', ['filter' => 'role:super_admin,channel_partner'], static func
     $routes->get('partner/portal', 'ChannelPartner\PartnerPortalController::index');
     $routes->post('api/partners/save', 'ChannelPartner\PartnerPortalController::savePartnerAjax');
     $routes->post('api/partners/kyc-upload', 'ChannelPartner\PartnerPortalController::uploadKycAjax');
+    $routes->post('api/partners/agreement-upload', 'ChannelPartner\PartnerPortalController::uploadAgreementAjax');
     $routes->post('api/partners/commission/(:num)', 'ChannelPartner\PartnerPortalController::approveCommissionAjax/$1');
+    $routes->post('api/partners/commission/(:num)/request-payout', 'ChannelPartner\PartnerPortalController::requestPayoutAjax/$1');
+    $routes->post('api/partners/commission/(:num)/dispute', 'ChannelPartner\PartnerPortalController::disputeCommissionAjax/$1');
+    $routes->get('api/partners/check-duplicate', 'Admin\LeadController::checkDuplicateAjax');
+    $routes->get('api/partners/lead-history/(:num)', 'Admin\LeadController::historyAjax/$1');
+    $routes->post('api/partners/submit-lead', 'Admin\LeadController::saveAjax');
     $routes->get('partner/commission-pdf/(:num)', 'ChannelPartner\PartnerPortalController::statementPdf/$1');
 });
 $routes->post('tenant/request-renewal/(:num)', 'Customer\PortalActionsController::requestRenewal/$1', ['filter' => 'role:super_admin,tenant']);

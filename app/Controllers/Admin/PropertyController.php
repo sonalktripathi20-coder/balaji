@@ -251,11 +251,23 @@ class PropertyController extends BaseController
         return $this->jsonSuccess([], "Property {$prop['property_code']} assigned to staff successfully.");
     }
 
+    private function canStaffAccessProperty(array $prop): bool
+    {
+        if (! in_array($this->currentRole(), ['staff', 'telecaller'], true)) {
+            return true;
+        }
+        $uid = $this->currentUserId();
+        return ((int) ($prop['assigned_staff_id'] ?? 0) === $uid) || ((int) ($prop['created_by'] ?? 0) === $uid);
+    }
+
     public function deactivateAjax(int $id)
     {
         $row = $this->db->table('properties')->where('id', $id)->get()->getRowArray();
         if (! $row) {
             return $this->jsonError('Property not found.', 404);
+        }
+        if (! $this->canStaffAccessProperty($row)) {
+            return $this->jsonError('Access Denied: Property is not assigned to you.', 403);
         }
         $newStatus = $row['status'] === 'Inactive' ? 'Available' : 'Inactive';
         $this->db->table('properties')->where('id', $id)->update([
@@ -288,9 +300,12 @@ class PropertyController extends BaseController
             throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound('Property not found');
         }
 
-        // Strict server-side ownership check for owner role
+        // Strict server-side ownership check for owner & staff roles
         if ($this->currentRole() === 'owner' && (int) $prop['owner_id'] !== (int) $this->getLinkedOwnerId()) {
             return $this->denyAccess('You can only view your own properties.');
+        }
+        if (! $this->canStaffAccessProperty($prop)) {
+            return $this->denyAccess('Access Denied: This property is not assigned to you.');
         }
 
         $qrUrl = base_url('property/qr/' . ($prop['qr_token'] ?: $prop['property_code']));
@@ -315,6 +330,10 @@ class PropertyController extends BaseController
 
     public function addInspectionAjax(int $id)
     {
+        $prop = $this->db->table('properties')->where('id', $id)->get()->getRowArray();
+        if (! $prop || ! $this->canStaffAccessProperty($prop)) {
+            return $this->jsonError('Access Denied: Property not found or not assigned to you.', 403);
+        }
         $this->db->table('property_inspections')->insert([
             'property_id'          => $id,
             'inspector_id'         => $this->currentUserId(),
@@ -331,27 +350,57 @@ class PropertyController extends BaseController
 
     public function uploadDocumentAjax(int $id)
     {
+        $prop = $this->db->table('properties')->where('id', $id)->get()->getRowArray();
+        if (! $prop || ! $this->canStaffAccessProperty($prop)) {
+            return $this->jsonError('Access Denied: Property not found or not assigned to you.', 403);
+        }
         try {
             $file = $this->request->getFile('document_file');
+            if (! $file || ! $file->isValid()) {
+                return $this->jsonError('Please choose a valid file.', 422);
+            }
+            $fileHash = sha1_file($file->getTempName());
+            $dup = $this->db->table('property_documents')
+                ->where(['property_id' => $id, 'document_hash' => $fileHash])
+                ->whereIn('status', ['Pending', 'Verified'])
+                ->get()->getRowArray();
+            if ($dup) {
+                return $this->jsonError("Duplicate Document Blocked: This exact file was already uploaded as '{$dup['title']}' (v{$dup['version']}).", 422);
+            }
+
             $saved = safe_upload($file, 'documents', ['pdf', 'jpg', 'jpeg', 'png', 'doc', 'docx']);
             if (! $saved) {
                 return $this->jsonError('Please choose a valid file.', 422);
             }
+            $docTypeId = (int) $this->request->getPost('document_type_id') ?: null;
+            $title     = trim((string) $this->request->getPost('title')) ?: $saved['file_name'];
+
+            $verQ = $this->db->table('property_documents')->selectMax('version', 'max_ver')->where('property_id', $id);
+            if ($docTypeId) {
+                $verQ->where('document_type_id', $docTypeId);
+            } else {
+                $verQ->where('LOWER(title)', strtolower($title));
+            }
+            $maxVerRow = $verQ->get()->getRowArray();
+            $nextVer   = ((int) ($maxVerRow['max_ver'] ?? 0)) + 1;
+
             $this->db->table('property_documents')->insert([
-                'property_id'      => $id,
-                'document_type_id' => (int) $this->request->getPost('document_type_id') ?: null,
-                'title'            => trim((string) $this->request->getPost('title')) ?: $saved['file_name'],
-                'file_name'        => $saved['file_name'],
-                'file_path'        => $saved['file_path'],
-                'version'          => 1,
-                'status'           => 'Pending',
-                'uploaded_by'      => $this->currentUserId(),
-                'expiry_date'      => $this->request->getPost('expiry_date') ?: null,
-                'created_at'       => date('Y-m-d H:i:s'),
-                'updated_at'       => date('Y-m-d H:i:s'),
+                'property_id'        => $id,
+                'document_type_id'   => $docTypeId,
+                'title'              => $title,
+                'file_name'          => $saved['file_name'],
+                'file_path'          => $saved['file_path'],
+                'document_hash'      => $fileHash,
+                'checklist_category' => trim((string) $this->request->getPost('checklist_category')) ?: 'Ownership',
+                'version'            => $nextVer,
+                'status'             => 'Pending',
+                'uploaded_by'        => $this->currentUserId(),
+                'expiry_date'        => $this->request->getPost('expiry_date') ?: null,
+                'created_at'         => date('Y-m-d H:i:s'),
+                'updated_at'         => date('Y-m-d H:i:s'),
             ]);
-            log_audit('UPLOAD', 'properties', 'property_document', $id, "Uploaded property document {$saved['file_name']}");
-            return $this->jsonSuccess([], 'Document uploaded.');
+            log_audit('UPLOAD', 'properties', 'property_document', $id, "Uploaded property document '{$title}' v{$nextVer} ({$saved['file_name']})");
+            return $this->jsonSuccess(['version' => $nextVer], "Document uploaded (v{$nextVer}).");
         } catch (\Throwable $e) {
             return $this->jsonError($e->getMessage(), 422);
         }

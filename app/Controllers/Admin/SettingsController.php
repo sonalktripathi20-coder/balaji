@@ -440,12 +440,22 @@ class SettingsController extends BaseController
             'updated_at'        => $now,
         ];
         if ($id > 0) {
+            $existingRule = $this->db->table('commission_rules')->where('id', $id)->get()->getRowArray();
+            if (! $existingRule) {
+                return $this->jsonError('Commission rule not found.', 404);
+            }
+            $newVersion = ((int) ($existingRule['version'] ?? 1)) + 1;
+            $data['version'] = $newVersion;
             $this->db->table('commission_rules')->where('id', $id)->update($data);
-            return $this->jsonSuccess([], 'Commission rule updated.');
+            log_audit('UPDATE_COMMISSION_RULE', 'settings', 'commission_rule', $id, "Updated commission rule '{$name}' to v{$newVersion}");
+            return $this->jsonSuccess(['version' => $newVersion], "Commission rule updated (v{$newVersion}).");
         }
+        $data['version']    = 1;
         $data['created_at'] = $now;
         $this->db->table('commission_rules')->insert($data);
-        return $this->jsonSuccess([], 'Commission rule added.', 201);
+        $ruleId = (int) $this->db->insertID();
+        log_audit('CREATE_COMMISSION_RULE', 'settings', 'commission_rule', $ruleId, "Created commission rule '{$name}' v1");
+        return $this->jsonSuccess(['id' => $ruleId, 'version' => 1], 'Commission rule added (v1).', 201);
     }
 
     public function saveSettingsAjax()

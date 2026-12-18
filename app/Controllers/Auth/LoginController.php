@@ -6,28 +6,15 @@ use App\Controllers\BaseController;
 
 class LoginController extends BaseController
 {
-    private array $portalLabels = [
-        'admin'      => ['roles' => ['super_admin'], 'title' => 'Super Admin Dashboard', 'subtitle' => 'Complete ERP, Staff Monitoring & Platform Control'],
-        'staff'      => ['roles' => ['staff', 'telecaller'], 'title' => 'Staff Dashboard', 'subtitle' => 'Tasks, Leads, Properties, Deals & Telecalling'],
-        'partner'    => ['roles' => ['channel_partner'], 'title' => 'Channel Partner Dashboard', 'subtitle' => 'Referrals, Deals & Automated Commission Ledger'],
-        'operations' => ['roles' => ['operations'], 'title' => 'Operations Dashboard', 'subtitle' => 'KYC, Agreements, Invoices, Inspections & Handover'],
-        'portal'     => ['roles' => ['owner', 'tenant'], 'title' => 'Owner & Tenant Self-Service Portal', 'subtitle' => 'Properties, Rental Agreements, Dues & Maintenance'],
-    ];
-
-    public function index(?string $portal = null)
+    public function index()
     {
         if ($user = current_user()) {
-            return redirect()->to(base_url(ltrim($user['dashboard_route'] ?? '/admin/dashboard', '/')));
+            $route = $this->resolveDashboardRoute((string) ($user['role_slug'] ?? ''), (string) ($user['dashboard_route'] ?? ''));
+            return redirect()->to(base_url(ltrim($route, '/')));
         }
 
-        $portalInfo = ($portal && isset($this->portalLabels[$portal]))
-            ? $this->portalLabels[$portal]
-            : ['role' => null, 'title' => 'Enterprise Sign In', 'subtitle' => 'Centralized Real Estate ERP & CRM Platform'];
-
         return view('auth/login', [
-            'portalKey'  => $portal,
-            'portalInfo' => $portalInfo,
-            'portals'    => $this->portalLabels,
+            'companyName' => get_setting('company_name', 'Balaji Realty'),
         ]);
     }
 
@@ -39,14 +26,13 @@ class LoginController extends BaseController
         ];
         if (! $this->validate($rules)) {
             if ($this->request->isAJAX()) {
-                return $this->jsonError('Please enter a valid email and password.', 422, $this->validator->getErrors());
+                return $this->jsonError('Please enter a valid email address and password.', 422, $this->validator->getErrors());
             }
-            return redirect()->back()->withInput()->with('error', 'Please enter a valid email and password.');
+            return redirect()->back()->withInput()->with('error', 'Please enter a valid email address and password.');
         }
 
         $email       = strtolower(trim((string) $this->request->getPost('email')));
         $password    = (string) $this->request->getPost('password');
-        $portalKey   = trim((string) $this->request->getPost('portal_key'));
         $ip          = $this->request->getIPAddress();
         $ua          = substr((string) $this->request->getUserAgent(), 0, 250);
         $maxAttempts = (int) get_setting('max_login_attempts', 5);
@@ -74,14 +60,6 @@ class LoginController extends BaseController
             return $this->loginFail('Account temporarily locked due to repeated failed attempts. Try again later.', 429);
         }
 
-        if ($portalKey && isset($this->portalLabels[$portalKey])) {
-            $expectedRoles = $this->portalLabels[$portalKey]['roles'] ?? [];
-            if (! in_array($user['role_slug'], $expectedRoles, true) && $user['role_slug'] !== 'super_admin') {
-                $this->logLogin($email, (int) $user['id'], $user['role_slug'], 'Failed', $ip, $ua, "Portal mismatch ({$portalKey})");
-                return $this->loginFail('This account does not belong to the selected portal. Use the matching portal or general login.', 403);
-            }
-        }
-
         if (! password_verify($password, $user['password_hash'])) {
             $attempts = ((int) $user['failed_login_attempts']) + 1;
             $update = ['failed_login_attempts' => $attempts];
@@ -93,7 +71,7 @@ class LoginController extends BaseController
             return $this->loginFail('Invalid email address or password.');
         }
 
-        // Successful authentication
+        // Successful authentication: reset lockout & record login metadata
         $this->db->table('users')->where('id', $user['id'])->update([
             'failed_login_attempts' => 0,
             'locked_until'          => null,
@@ -101,7 +79,7 @@ class LoginController extends BaseController
             'last_login_ip'         => $ip,
         ]);
 
-        // Load effective permissions (role_permissions merged with user_permissions overrides)
+        // Load effective permissions from MySQL (role_permissions merged with user_permissions overrides)
         $rolePerms = $this->db->table('role_permissions rp')
             ->select('p.id, p.slug')
             ->join('permissions p', 'p.id = rp.permission_id')
@@ -124,6 +102,8 @@ class LoginController extends BaseController
             }
         }
 
+        $dashboardRoute = $this->resolveDashboardRoute((string) $user['role_slug'], (string) ($user['dashboard_route'] ?? ''));
+
         $this->session->regenerate();
         $this->session->set([
             'auth_user' => [
@@ -135,7 +115,7 @@ class LoginController extends BaseController
                 'role_id'         => (int) $user['role_id'],
                 'role_slug'       => $user['role_slug'],
                 'role_name'       => $user['role_name'],
-                'dashboard_route' => $user['dashboard_route'],
+                'dashboard_route' => $dashboardRoute,
             ],
             'auth_permissions' => array_values($permSet),
             'last_activity_ts' => time(),
@@ -144,7 +124,7 @@ class LoginController extends BaseController
         $this->logLogin($email, (int) $user['id'], $user['role_slug'], 'Success', $ip, $ua, null);
         log_audit('LOGIN', 'auth', 'user', (int) $user['id'], "User {$user['full_name']} ({$user['role_name']}) logged in");
 
-        $redirectUrl = base_url(ltrim($user['dashboard_route'], '/'));
+        $redirectUrl = base_url(ltrim($dashboardRoute, '/'));
         if ($this->request->isAJAX()) {
             return $this->jsonSuccess(['redirect' => $redirectUrl], 'Login successful. Redirecting...');
         }
@@ -158,6 +138,18 @@ class LoginController extends BaseController
         }
         $this->session->destroy();
         return redirect()->to(base_url('login'))->with('success', 'You have been signed out safely.');
+    }
+
+    private function resolveDashboardRoute(string $roleSlug, string $dbRoute): string
+    {
+        return match ($roleSlug) {
+            'super_admin'         => '/admin/dashboard',
+            'staff', 'telecaller' => '/staff/dashboard',
+            'channel_partner'     => '/partner/dashboard',
+            'operations'          => '/operations/dashboard',
+            'owner', 'tenant'     => '/portal',
+            default               => $dbRoute !== '' ? $dbRoute : '/login',
+        };
     }
 
     private function loginFail(string $message, int $code = 401)

@@ -202,6 +202,22 @@ class CustomerController extends BaseController
     public function uploadKycAjax(int $id)
     {
         try {
+            $docTypeId = (int) $this->request->getPost('document_type_id') ?: null;
+            $docNumber = trim((string) $this->request->getPost('document_number'));
+            $expiry    = trim((string) $this->request->getPost('expiry_date')) ?: null;
+
+            if ($docNumber !== '') {
+                $dupQ = $this->db->table('kyc_documents')
+                    ->where(['entity_type' => 'customer', 'entity_id' => $id, 'document_number' => $docNumber])
+                    ->whereIn('verification_status', ['Pending', 'Verified']);
+                if ($docTypeId) {
+                    $dupQ->where('document_type_id', $docTypeId);
+                }
+                if ($dupQ->get()->getRowArray()) {
+                    return $this->jsonError("Duplicate KYC Document Blocked: {$docNumber} is already Pending or Verified.", 422);
+                }
+            }
+
             $file = $this->request->getFile('kyc_file');
             $saved = safe_upload($file, 'kyc', ['pdf', 'jpg', 'jpeg', 'png']);
             if (! $saved) {
@@ -211,16 +227,18 @@ class CustomerController extends BaseController
             $this->db->table('kyc_documents')->insert([
                 'entity_type'         => 'customer',
                 'entity_id'           => $id,
-                'document_type_id'    => (int) $this->request->getPost('document_type_id') ?: null,
-                'document_number'     => trim((string) $this->request->getPost('document_number')),
+                'document_type_id'    => $docTypeId,
+                'document_number'     => $docNumber,
                 'file_name'           => $saved['file_name'],
                 'file_path'           => $saved['file_path'],
                 'verification_status' => 'Pending',
+                'expiry_date'         => $expiry,
+                'remarks'             => trim((string) $this->request->getPost('remarks')) ?: null,
                 'uploaded_by'         => $this->currentUserId(),
                 'created_at'          => $now,
                 'updated_at'          => $now,
             ]);
-            $this->db->table('customers')->where('id', $id)->update(['kyc_status' => 'Submitted', 'updated_at' => $now]);
+            $this->db->table('customers')->where('id', $id)->update(['kyc_status' => 'Submitted', 'kyc_remarks' => null, 'updated_at' => $now]);
             log_audit('UPLOAD', 'customers', 'customer', $id, "Uploaded KYC document {$saved['file_name']}");
             return $this->jsonSuccess([], 'KYC document uploaded and marked Submitted.');
         } catch (\Throwable $e) {
@@ -237,23 +255,36 @@ class CustomerController extends BaseController
         if (! in_array($status, ['Verified', 'Rejected'], true)) {
             return $this->jsonError('Invalid KYC verification status.', 422);
         }
-        $remarks = trim((string) ($this->request->getPost('kyc_remarks') ?? $this->request->getPost('remarks') ?? ''));
+        $remarks = trim((string) ($this->request->getPost('rejection_reason') ?? $this->request->getPost('kyc_remarks') ?? $this->request->getPost('remarks') ?? ''));
+        if ($status === 'Rejected' && $remarks === '') {
+            return $this->jsonError('Mandatory rejection reason is required when rejecting Customer KYC.', 422);
+        }
+
+        // Maker-checker enforcement: verifier cannot verify/reject their own uploaded KYC submission
+        $latestDoc = $this->db->table('kyc_documents')
+            ->where(['entity_type' => 'customer', 'entity_id' => $id])
+            ->orderBy('id', 'DESC')->get()->getRowArray();
+        if ($latestDoc && (int) ($latestDoc['uploaded_by'] ?? 0) === $this->currentUserId()) {
+            return $this->jsonError('Maker-Checker Violation: You cannot verify or reject a Customer KYC document you uploaded yourself.', 403);
+        }
+
         $now = date('Y-m-d H:i:s');
         $this->db->table('customers')->where('id', $id)->update([
             'kyc_status'      => $status,
             'kyc_verified_by' => $this->currentUserId(),
             'kyc_verified_at' => $now,
-            'kyc_remarks'     => $remarks,
+            'kyc_remarks'     => $remarks ?: null,
             'updated_at'      => $now,
         ]);
         $this->db->table('kyc_documents')->where(['entity_type' => 'customer', 'entity_id' => $id])->update([
             'verification_status' => $status,
             'verified_by'         => $this->currentUserId(),
             'verified_at'         => $now,
+            'remarks'             => $remarks ?: null,
             'rejection_reason'    => $status === 'Rejected' ? $remarks : null,
             'updated_at'          => $now,
         ]);
-        log_audit('VERIFY_KYC', 'customers', 'customer', $id, "Marked Customer #{$id} KYC as {$status}");
+        log_audit('VERIFY_KYC', 'customers', 'customer', $id, "Marked Customer #{$id} KYC as {$status}" . ($remarks ? ": {$remarks}" : ''));
         return $this->jsonSuccess([], "Customer KYC marked as {$status}.");
     }
 }
